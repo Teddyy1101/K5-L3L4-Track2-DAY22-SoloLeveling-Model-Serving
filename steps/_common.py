@@ -35,6 +35,23 @@ def machine() -> dict:
             gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True)
             if gpu.returncode == 0 and gpu.stdout.strip():
                 info["gpu"] = gpu.stdout.strip().splitlines()[0]
+        elif platform.system() == "Windows":
+            import ctypes
+            import winreg
+
+            info["chip"] = platform.processor()
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                info["chip"] = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+            memory = (ctypes.c_uint64 * 8)()
+            memory[0] = ctypes.sizeof(memory)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
+                info["ram_gb"] = round(memory[1] / 2**30, 2)
+            if os.environ.get("GGML_VK_VISIBLE_DEVICES") is not None:
+                info["vulkan_visible_devices"] = os.environ["GGML_VK_VISIBLE_DEVICES"]
+            gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                                 capture_output=True, text=True, timeout=5)
+            if gpu.returncode == 0:
+                info["gpu"] = gpu.stdout.strip()
         else:
             info["chip"] = platform.processor()
     except Exception:  # noqa: BLE001 - metadata is best effort

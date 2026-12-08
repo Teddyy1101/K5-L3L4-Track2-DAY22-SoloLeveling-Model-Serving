@@ -54,7 +54,8 @@ def bench(model: str, repeats: int) -> dict:
     rows = json.loads(out.stdout)
     pp = next(r for r in rows if r["n_prompt"] > 0)
     tg = next(r for r in rows if r["n_gen"] > 0)
-    return {"pp512_tok_s": pp["avg_ts"], "pp512_std": pp["stddev_ts"], "tg128_tok_s": tg["avg_ts"], "tg128_std": tg["stddev_ts"],
+    return {"pp512_tok_s": pp["avg_ts"], "pp512_std": pp["stddev_ts"], "pp512_samples": pp["samples_ts"],
+            "tg128_tok_s": tg["avg_ts"], "tg128_std": tg["stddev_ts"],
             "tg128_samples": tg["samples_ts"], "repeats": repeats, "model_type": tg.get("model_type"), "device": tg.get("gpu_info") or tg.get("cpu_info")}
 
 
@@ -63,7 +64,7 @@ _NUM = r"([-\d.]+)"
 
 def kld(model: str, base: str, ctx: int, chunks: int, log: Path) -> dict:
     cmd = [find("llama-perplexity"), "-m", model, "--kl-divergence-base", base, "--kl-divergence", "-c", str(ctx), "--chunks", str(chunks)]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    out = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=3600)
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(out.stdout + out.stderr, encoding="utf-8")
     t = out.stdout + out.stderr
@@ -72,7 +73,7 @@ def kld(model: str, base: str, ctx: int, chunks: int, log: Path) -> dict:
            "same_top_pct": grab(r"Same top p:\s*" + _NUM), "ppl_q": grab(r"Mean PPL\(Q\)\s*:\s*" + _NUM),
            "ppl_base": grab(r"Mean PPL\(base\)\s*:\s*" + _NUM), "ppl_ratio": grab(r"Mean PPL\(Q\)/PPL\(base\)\s*:\s*" + _NUM),
            "ctx": ctx, "chunks": chunks, "log": str(log.relative_to(ROOT))}
-    if res["mean_kld"] is None:
+    if out.returncode != 0 or any(res[key] is None for key in ("mean_kld", "same_top_pct", "ppl_ratio")):
         raise SystemExit(f"Không đọc được KLD. Xem {log} (base logits phải tính với cùng -c và cùng file văn bản).")
     return res
 
@@ -87,10 +88,13 @@ def make_base(base_model: str, ctx: int, chunks: int, out: Path) -> str:
 def vi_score(model: str, port: int) -> dict:
     tasks = load_jsonl("vi_tasks.jsonl")
     rows = []
-    with llama_server(model, port, 4096, 1, log=ROOT / "results" / "logs" / f"vi-{Path(model).stem}.log") as (url, _):
+    with llama_server(model, port, 4096, 1, ["--cache-ram", "0"],
+                      log=ROOT / "results" / "logs" / f"vi-{Path(model).stem}.log") as (url, _):
         for t in tasks:
             r = complete_sync(url, {"prompt": gate_prompt(t), "n_predict": 32, "temperature": 0, "seed": 0})
-            rows.append({"id": t["id"], "kind": t["kind"], "ok": bool(r.ok and gate_correct(t, r.text)), "answer": t["answer"],
+            if not r.ok and r.error != "no token streamed (n_predict too small or empty output?)":
+                raise SystemExit(f"Lỗi khi chấm {Path(model).name}, task {t['id']}: {r.error}")
+            rows.append({"id": t["id"], "kind": t["kind"], "ok": gate_correct(t, r.text), "answer": t["answer"],
                          "output": r.text.strip()[:80], "error": r.error})
     n_ok = sum(x["ok"] for x in rows)
     return {"n": len(rows), "correct": n_ok, "score_pct": 100 * n_ok / len(rows), "items": rows}

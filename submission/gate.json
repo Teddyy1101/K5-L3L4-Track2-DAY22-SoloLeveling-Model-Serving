@@ -1,6 +1,6 @@
 {
- "max_mean_kld": null,
- "min_same_top_pct": null,
- "max_vi_drop_pts": null,
- "why": ""
+ "max_mean_kld": 0.05,
+ "min_same_top_pct": 90,
+ "max_vi_drop_pts": 5,
+ "why": "Giới hạn sai khác phân phối, yêu cầu giữ ít nhất 9 trên 10 token top-1 và cho phép mất tối đa 1 câu trong bộ 30 task tiếng Việt so với bản 16 bit."
 }

@@ -10,8 +10,9 @@ p50/p95 TTFT, decode rhythm (ITL), throughput and goodput under your SLO.
   python steps/4_sweep.py --model ... --np 1 2 4 --rates 0.1 0.2 0.4 0.8 --n 16
   python steps/4_sweep.py --model ... --prefix unique     # every request a different 3k prefix (no cache help)
 
-Time budget: auto rates are 0.5–4 × what one slot serves alone, 20 requests each (p95 of 20 = 19th value), and a level stops the
-ladder once p95 TTFT passes 2.5 × SLO, measured on a MacBook Air M4 16 GB with Qwen3-8B Q4_K_M: -np 1 2 4 ≈ 16 min, warm-up included.
+Auto rates run from 0.5 to 3 × single-slot service capacity, normally with 20 requests per rate (p95 is the 19th value).
+After at least four points a curve can stop early on excessive TTFT or two consecutive unstable points.
+Explicit --rates are all measured on every curve.
 
 Write the SLO before you look (--slo-ttft, --slo-itl, defaults 2 s and 0.1 s). Same input and output length at
 every level: --n-predict tokens with ignore_eos, so a "fast" level is not just one that answered shorter.
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+from pathlib import Path
 
 from _common import ROOT, find_model, save, stamp, table
 
@@ -46,8 +48,19 @@ async def warm_up(url, make, np_):
     from servekit.client import complete
     out = []
     for rnd in range(2):
-        out += await asyncio.gather(*(complete(url, make(10_000 + rnd * 100 + k), 600) for k in range(np_)))
+        out += await asyncio.gather(*(complete(url, {**make(10_000 + rnd * 100 + k), "id_slot": k}, 600) for k in range(np_)))
     return out
+
+
+def plot_sweep(curves: list[dict], slo_ttft: float, prefix: str):
+    series = []
+    for curve in curves:
+        rate = curve["knee_rate"]
+        label = f"-np {curve['np']} · knee {rate:g}" if rate is not None else f"-np {curve['np']} · chưa đạt SLO"
+        series.append({"name": label, "pts": [(point["rate"], point["ttft_p95_s"]) for point in curve["points"]]})
+    svgplot.lines(ROOT / "results" / "sweep.svg", series,
+                  title=f"p95 TTFT theo tốc độ đến (open-loop, {prefix} prefix)", xlabel="request/giây", ylabel="p95 TTFT (s)",
+                  hline=(slo_ttft, f"SLO {slo_ttft:g} s"))
 
 
 def main():
@@ -62,7 +75,7 @@ def main():
     ap.add_argument("--slo-itl", type=float, default=0.1)
     ap.add_argument("--burstiness", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=22)
-    ap.add_argument("--stop-factor", type=float, default=2.5, help="bỏ các rate cao hơn khi p95 TTFT > factor × SLO")
+    ap.add_argument("--stop-factor", type=float, default=2.5, help="dừng dãy rate tự chọn nếu p95 TTFT > factor × SLO")
     ap.add_argument("--timeout", type=float, default=30.0, help="request lâu hơn thế bị tính là lỗi (đã vỡ SLO)")
     ap.add_argument("--port", type=int, default=8792)
     a = ap.parse_args()
@@ -73,7 +86,7 @@ def main():
     rates, curves = a.rates, []
     for np_ in a.np:
         log = ROOT / "results" / "logs" / f"sweep-np{np_}.log"
-        with llama_server(model, a.port, per_slot * np_, np_, log=log) as (url, argv):
+        with llama_server(model, a.port, per_slot * np_, np_, ["--cache-ram", "0", "--no-kv-unified"], log=log) as (url, argv):
             # Warm-up: llama.cpp keeps one cache PER SLOT. np requests at once put the shared prefix into every slot
             # (otherwise the first requests of the sweep pay a cold 3k-token prefill on each new slot).
             warm = asyncio.run(warm_up(url, make, np_))
@@ -91,30 +104,23 @@ def main():
                 # same seed at every level and every -np: one arrival pattern, only squeezed faster (common random numbers)
                 res, wall = asyncio.run(run_open_loop(url, make, rate, a.n, seed=a.seed, burstiness=a.burstiness, timeout=a.timeout))
                 s = summarize(res, wall, a.slo_ttft, a.slo_itl, offered_rps=rate)
-                pts.append({"rate": rate, **s, "requests": [{k: x.row()[k] for k in ("ok", "ttft_s", "e2e_s", "prompt_n", "cache_n")}
+                pts.append({"rate": rate, **s, "requests": [{k: x.row()[k] for k in ("ok", "ttft_s", "e2e_s", "itl_mean_s", "n_out", "prompt_n", "cache_n")}
                                                              for x in res]})
                 print(f"  -np {np_}  rate {rate:6.3f}/s  p95 TTFT {s['ttft_p95_s'] or math.nan:7.2f}s  ITL p50 "
                       f"{(s['itl_p50_s'] or math.nan) * 1000:5.0f}ms  xong {s['achieved_rps']:.2f}/s  goodput {s['goodput_rps'] or 0:.3f}/s"
                       f"{'' if s['stable'] else '  ⚠ hàng chờ đang dài ra'}{'  lỗi ' + str(s['n_err']) if s['n_err'] else ''}")
-                if (s["ttft_p95_s"] and s["ttft_p95_s"] > a.stop_factor * a.slo_ttft) or (s["stable"] is False and len(pts) >= 2
-                                                                                         and pts[-2].get("stable") is False):
-                    break  # two unstable levels in a row: the rest of the ladder only costs time
-        k = knee(pts, a.slo_ttft)
-        curves.append({"np": np_, "ctx": per_slot * np_, "argv": [argv[0].split("/")[-1]] + argv[1:], "points": pts, "knee_rate": k})
+                ttft_overload = s["ttft_p95_s"] is not None and s["ttft_p95_s"] > a.stop_factor * a.slo_ttft
+                if not a.rates and len(pts) >= 4 and (ttft_overload or not (s["stable"] or pts[-2]["stable"])):
+                    break
+        k = knee(pts, a.slo_ttft, slo_itl=a.slo_itl)
+        curves.append({"np": np_, "ctx": per_slot * np_, "argv": [Path(argv[0]).name, *argv[1:]], "points": pts, "knee_rate": k})
 
     print(table([[c["np"], c["knee_rate"], max((p["goodput_rps"] or 0) for p in c["points"]),
                   next((f"{p['itl_p50_s'] * 1000:.0f}" for p in c["points"] if p["itl_p50_s"]), None)] for c in curves],
                 ["-np", "knee (req/s)", "goodput max (req/s)", "ITL p50 lúc tải nhẹ (ms)"]))
-    marks = []
-    for c in curves:
-        if c["knee_rate"] is not None:
-            y = next(p["ttft_p95_s"] for p in c["points"] if p["rate"] == c["knee_rate"])
-            marks.append((c["knee_rate"], y, f"knee np{c['np']}"))
-    svgplot.lines(ROOT / "results" / "sweep.svg",
-                  [{"name": f"-np {c['np']}", "pts": [(p["rate"], p["ttft_p95_s"]) for p in c["points"]]} for c in curves],
-                  title=f"p95 TTFT theo tốc độ đến (open-loop, {a.prefix} prefix)", xlabel="request/giây", ylabel="p95 TTFT (s)",
-                  hline=(a.slo_ttft, f"SLO {a.slo_ttft:g} s"), marks=marks, ymax=max(a.slo_ttft * a.stop_factor, a.slo_ttft * 1.5))
-    save("sweep.json", stamp(f"llama.cpp {version()}", model=model.split("/")[-1], slo={"ttft_p95_s": a.slo_ttft, "itl_s": a.slo_itl},
+    plot_sweep(curves, a.slo_ttft, a.prefix)
+    save("sweep.json", stamp(f"llama.cpp {version()}", model=Path(model).name,
+                             slo={"ttft_p95_s": a.slo_ttft, "itl_s": a.slo_itl, "itl_stat": "p95 of per-request mean ITL"},
                              load={"kind": "open-loop poisson", "burstiness": a.burstiness, "n_per_rate": a.n, "n_predict": a.n_predict,
                                    "ignore_eos": True, "prefix": a.prefix, "seed": a.seed}, rates=rates, curves=curves))
 

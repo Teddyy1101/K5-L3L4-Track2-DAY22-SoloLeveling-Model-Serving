@@ -14,8 +14,10 @@ from pathlib import Path
 def find(binary: str) -> str:
     """Find a llama.cpp binary: $LLAMA_BIN_DIR first, then PATH."""
     d = os.environ.get("LLAMA_BIN_DIR")
-    if d and (Path(d) / binary).exists():
-        return str(Path(d) / binary)
+    if d:
+        local_binary = shutil.which(binary, path=d)
+        if local_binary:
+            return str(Path(local_binary).resolve())
     p = shutil.which(binary)
     if not p:
         raise SystemExit(
@@ -53,22 +55,28 @@ def llama_server(model: str, port: int = 8792, ctx: int = 4096, parallel: int = 
     log = Path(log)
     log.parent.mkdir(parents=True, exist_ok=True)
     fh = open(log, "w", encoding="utf-8")
-    proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT)
     try:
-        t0 = time.time()
-        while not healthy(url):
-            if proc.poll() is not None:
-                fh.flush()
-                tail = log.read_text(encoding="utf-8", errors="replace")[-1500:]
-                raise SystemExit(f"llama-server thoát với mã {proc.returncode}. Cuối log ({log}):\n{tail}")
-            if time.time() - t0 > wait_s:
-                raise SystemExit(f"llama-server chưa sẵn sàng sau {wait_s:.0f}s. Xem {log}.")
-            time.sleep(0.4)
-        yield url, argv
-    finally:
-        proc.send_signal(signal.SIGINT)
+        proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT)
         try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            started = time.monotonic()
+            while not healthy(url):
+                if proc.poll() is not None:
+                    tail = log.read_text(encoding="utf-8", errors="replace")[-1500:]
+                    raise SystemExit(f"llama-server thoát với mã {proc.returncode}. Cuối log ({log}):\n{tail}")
+                if time.monotonic() - started > wait_s:
+                    raise SystemExit(f"llama-server chưa sẵn sàng sau {wait_s:.0f}s. Xem {log}.")
+                time.sleep(0.4)
+            yield url, argv
+        finally:
+            if proc.poll() is None:
+                if os.name == "nt":
+                    proc.terminate()
+                else:
+                    proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+    finally:
         fh.close()
